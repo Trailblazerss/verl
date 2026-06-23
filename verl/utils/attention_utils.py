@@ -12,9 +12,49 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import warnings
 from typing import Callable
 
+import torch
+import torch.nn.functional as F
+from einops import rearrange as einops_rearrange
+
 _index_first_axis, _pad_input, _rearrange, _unpad_input = None, None, None, None
+
+
+def _fallback_index_first_axis(input: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+    assert input.ndim >= 2
+    other_shape = input.shape[1:]
+    flattened = input.reshape(input.shape[0], -1)
+    return flattened.index_select(0, indices).reshape(-1, *other_shape)
+
+
+def _fallback_pad_input(hidden_states: torch.Tensor, indices: torch.Tensor, batch: int, seqlen: int) -> torch.Tensor:
+    output = torch.zeros((batch * seqlen), *hidden_states.shape[1:], device=hidden_states.device, dtype=hidden_states.dtype)
+    output[indices] = hidden_states
+    return output.view(batch, seqlen, *hidden_states.shape[1:])
+
+
+def _fallback_unpad_input(
+    hidden_states: torch.Tensor, attention_mask: torch.Tensor, unused_mask: torch.Tensor | None = None
+):
+    all_masks = (attention_mask + unused_mask) if unused_mask is not None else attention_mask
+    seqlens_in_batch = all_masks.sum(dim=-1, dtype=torch.int32)
+    used_seqlens_in_batch = attention_mask.sum(dim=-1, dtype=torch.int32)
+    indices = torch.nonzero(all_masks.flatten(), as_tuple=False).flatten()
+    max_seqlen_in_batch = seqlens_in_batch.max().item()
+    cu_seqlens = F.pad(torch.cumsum(seqlens_in_batch, dim=0, dtype=torch.int32), (1, 0))
+    return (
+        _fallback_index_first_axis(hidden_states.reshape(-1, *hidden_states.shape[2:]), indices),
+        indices,
+        cu_seqlens,
+        max_seqlen_in_batch,
+        used_seqlens_in_batch,
+    )
+
+
+def _fallback_rearrange(*args, **kwargs):
+    return einops_rearrange(*args, **kwargs)
 
 
 def _get_attention_functions() -> tuple[Callable, Callable, Callable, Callable]:
@@ -27,7 +67,19 @@ def _get_attention_functions() -> tuple[Callable, Callable, Callable, Callable]:
     if is_torch_npu_available(check_device=False):
         from verl.utils.npu_flash_attn_utils import index_first_axis, pad_input, rearrange, unpad_input
     else:
-        from flash_attn.bert_padding import index_first_axis, pad_input, rearrange, unpad_input
+        try:
+            from flash_attn.bert_padding import index_first_axis, pad_input, rearrange, unpad_input
+        except (ImportError, OSError) as exc:
+            warnings.warn(
+                f"Falling back to pure-PyTorch attention padding helpers because flash_attn.bert_padding "
+                f"could not be imported: {exc}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            index_first_axis = _fallback_index_first_axis
+            pad_input = _fallback_pad_input
+            rearrange = _fallback_rearrange
+            unpad_input = _fallback_unpad_input
 
     _index_first_axis, _pad_input, _rearrange, _unpad_input = index_first_axis, pad_input, rearrange, unpad_input
 

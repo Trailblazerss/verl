@@ -22,12 +22,13 @@ from typing import Any, Callable, Optional
 
 import ray
 import vllm.entrypoints.cli.serve
+import uvloop
 from packaging import version
 from ray.actor import ActorHandle
 from vllm import SamplingParams
 from vllm.engine.arg_utils import AsyncEngineArgs
-from vllm.entrypoints.cli.serve import run_headless
 from vllm.entrypoints.openai.api_server import build_app, init_app_state
+from vllm.engine.async_llm_engine import AsyncLLMEngine
 from vllm.inputs import TokensPrompt
 from vllm.lora.request import LoRARequest
 from vllm.outputs import RequestOutput
@@ -52,6 +53,14 @@ from verl.workers.rollout.vllm_rollout.utils import (
     extract_prompt_logprobs,
     get_vllm_max_lora_rank,
 )
+
+try:
+    from vllm.entrypoints.cli.serve import run_headless
+except ImportError:
+    from vllm.entrypoints.cli.serve import run_server as _run_server
+
+    def run_headless(args: argparse.Namespace):
+        uvloop.run(_run_server(args))
 
 _VLLM_VERSION = version.parse(vllm.__version__)
 _RESET_PREFIX_CACHE_KWARGS = {}
@@ -79,6 +88,102 @@ else:
 
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
+
+_SUPPORTED_SERVE_ARG_DESTS: Optional[set[str]] = None
+
+
+def _get_supported_serve_arg_dests() -> Optional[set[str]]:
+    global _SUPPORTED_SERVE_ARG_DESTS
+    if _SUPPORTED_SERVE_ARG_DESTS is not None:
+        return _SUPPORTED_SERVE_ARG_DESTS
+
+    try:
+        import vllm.entrypoints.cli.main as cli_main
+
+        parser = FlexibleArgumentParser(description="vLLM CLI")
+        subparsers = parser.add_subparsers(required=False, dest="subparser")
+        for cmd_module in cli_main.CMD_MODULES:
+            for cmd in cmd_module.cmd_init():
+                cmd.subparser_init(subparsers).set_defaults(dispatch_function=cmd.cmd)
+
+        serve_parser = subparsers.choices.get("serve")
+        if serve_parser is None:
+            return None
+
+        _SUPPORTED_SERVE_ARG_DESTS = {action.dest for action in serve_parser._actions}
+    except Exception:
+        return None
+
+    return _SUPPORTED_SERVE_ARG_DESTS
+
+
+class _CompatV0AsyncLLM:
+    def __init__(self, engine, model_config):
+        self._engine = engine
+        self.model_config = model_config
+
+    def __getattr__(self, name):
+        return getattr(self._engine, name)
+
+    async def collective_rpc(
+        self,
+        method,
+        timeout=None,
+        args=(),
+        kwargs=None,
+    ):
+        return self._engine.engine.collective_rpc(
+            method=method,
+            timeout=timeout,
+            args=args,
+            kwargs=kwargs,
+        )
+
+    async def reset_mm_cache(self) -> None:
+        return None
+
+    async def wait_for_requests_to_drain(self) -> None:
+        return None
+
+    async def get_supported_tasks(self):
+        return ()
+
+
+def _build_async_llm_with_v0_fallback(
+    *,
+    vllm_config,
+    usage_context,
+    start_engine_loop=True,
+    stat_loggers=None,
+    disable_log_requests=False,
+    disable_log_stats=False,
+):
+    try:
+        return AsyncLLM.from_vllm_config(
+            vllm_config=vllm_config,
+            start_engine_loop=start_engine_loop,
+            usage_context=usage_context,
+            stat_loggers=stat_loggers,
+            disable_log_requests=disable_log_requests,
+            disable_log_stats=disable_log_stats,
+        )
+    except ValueError as exc:
+        if "VLLM_USE_V1=False" not in str(exc):
+            raise
+
+        logger.warning(
+            "Falling back to AsyncLLMEngine.from_vllm_config due to VLLM_USE_V1 mismatch: %s",
+            exc,
+        )
+        engine = AsyncLLMEngine.from_vllm_config(
+            vllm_config=vllm_config,
+            start_engine_loop=start_engine_loop,
+            usage_context=usage_context,
+            stat_loggers=stat_loggers,
+            disable_log_requests=disable_log_requests,
+            disable_log_stats=disable_log_stats,
+        )
+        return _CompatV0AsyncLLM(engine=engine, model_config=vllm_config.model_config)
 
 
 class vLLMHttpServer:
@@ -234,22 +339,25 @@ class vLLMHttpServer:
 
         quantization, hf_overrides = self._apply_quantization()
 
-        compilation_config = engine_kwargs.pop("compilation_config", None) or {}
-        if isinstance(compilation_config, str):
-            compilation_config = json.loads(compilation_config)
-        compilation_config.setdefault("cudagraph_mode", "FULL_AND_PIECEWISE")
+        compilation_config = engine_kwargs.pop("compilation_config", None)
+        if compilation_config in (None, "", 0, "0", False):
+            compilation_config = "0"
+        else:
+            if isinstance(compilation_config, str):
+                compilation_config = json.loads(compilation_config)
+            compilation_config.setdefault("cudagraph_mode", "FULL_AND_PIECEWISE")
 
-        # FULL cuda graph is not yet supported with DCP, downgrade to PIECEWISE
-        dcp_size = engine_kwargs.get("decode_context_parallel_size", 1) or 1
-        if dcp_size > 1 and compilation_config["cudagraph_mode"] == "FULL_AND_PIECEWISE":
-            logger.warning(
-                "FULL cuda graph is not supported with DCP (decode_context_parallel_size=%d), "
-                "downgrading cudagraph_mode to PIECEWISE.",
-                dcp_size,
-            )
-            compilation_config["cudagraph_mode"] = "PIECEWISE"
+            # FULL cuda graph is not yet supported with DCP, downgrade to PIECEWISE
+            dcp_size = engine_kwargs.get("decode_context_parallel_size", 1) or 1
+            if dcp_size > 1 and compilation_config["cudagraph_mode"] == "FULL_AND_PIECEWISE":
+                logger.warning(
+                    "FULL cuda graph is not supported with DCP (decode_context_parallel_size=%d), "
+                    "downgrading cudagraph_mode to PIECEWISE.",
+                    dcp_size,
+                )
+                compilation_config["cudagraph_mode"] = "PIECEWISE"
 
-        compilation_config = json.dumps(compilation_config)
+            compilation_config = json.dumps(compilation_config)
         args = {
             "dtype": self.config.dtype,
             "load_format": self.config.load_format,
@@ -357,6 +465,20 @@ class vLLMHttpServer:
         if self.config.enable_rollout_routing_replay:
             args.update({"enable_return_routed_experts": True})
 
+        supported_arg_dests = _get_supported_serve_arg_dests()
+        if supported_arg_dests is not None:
+            unsupported_args = sorted(
+                key for key, value in args.items() if value is not None and key not in supported_arg_dests
+            )
+            for key in unsupported_args:
+                args.pop(key, None)
+            if unsupported_args:
+                logger.warning(
+                    "Dropping unsupported vLLM serve args for vLLM %s: %s",
+                    vllm.__version__,
+                    unsupported_args,
+                )
+
         server_args = ["serve", self.model_config.local_path] + build_cli_args_from_config(args)
 
         if self.replica_rank == 0:
@@ -395,7 +517,11 @@ class vLLMHttpServer:
         if "disable_log_stats" in fn_args:
             kwargs["disable_log_stats"] = engine_args.disable_log_stats
 
-        engine_client = AsyncLLM.from_vllm_config(vllm_config=vllm_config, usage_context=usage_context, **kwargs)
+        engine_client = _build_async_llm_with_v0_fallback(
+            vllm_config=vllm_config,
+            usage_context=usage_context,
+            **kwargs,
+        )
 
         # Don't keep the dummy data in memory
         await engine_client.reset_mm_cache()
@@ -512,7 +638,9 @@ class vLLMHttpServer:
         if audio_data is not None:
             multi_modal_data["audio"] = audio_data
 
-        prompt_kwargs = {"prompt_token_ids": prompt_ids, "multi_modal_data": multi_modal_data}
+        prompt_kwargs = {"prompt_token_ids": prompt_ids}
+        if multi_modal_data:
+            prompt_kwargs["multi_modal_data"] = multi_modal_data
         if mm_processor_kwargs:
             prompt_kwargs["mm_processor_kwargs"] = mm_processor_kwargs
         try:

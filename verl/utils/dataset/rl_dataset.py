@@ -254,7 +254,10 @@ class RLHFDataset(Dataset):
                         apply_kwargs.pop("return_tensors", None)
 
                         tokenized_prompt = tokenizer.apply_chat_template(
-                            doc[prompt_key], add_generation_prompt=True, tokenize=True, **apply_kwargs
+                            self._normalize_prompt_messages(doc[prompt_key]),
+                            add_generation_prompt=True,
+                            tokenize=True,
+                            **apply_kwargs,
                         )
                         return len(normalize_token_ids(tokenized_prompt))
                     except Exception:
@@ -307,7 +310,7 @@ class RLHFDataset(Dataset):
         Returns:
             messages: List of messages with replaced placeholder.
         """
-        messages: list = example[key]
+        messages = self._normalize_prompt_messages(example[key])
         # When concatenating multimodal datasets, get will return None for samples without a modality column.
         images = example.get(self.image_key, None) or []
         videos = example.get(self.video_key, None) or []
@@ -364,6 +367,21 @@ class RLHFDataset(Dataset):
         assert video_offset == len(videos), f"video_offset {video_offset} != len(videos) {len(videos)}"
         assert audio_offset == len(audios), f"audio_offset {audio_offset} != len(audios) {len(audios)}"
         return messages
+
+    @staticmethod
+    def _normalize_prompt_messages(prompt: Any) -> list[dict]:
+        """Accept both legacy string prompts and chat-message prompts.
+
+        Older pipelines stored `prompt` as a plain instruction string, while the
+        current rollout stack expects `raw_prompt` to be a list of OpenAI-style
+        chat messages. Treat a bare string as a single user turn so current
+        AgentLoop code does not iterate character-by-character.
+        """
+        if isinstance(prompt, str):
+            return [{"role": "user", "content": prompt}]
+        if isinstance(prompt, list):
+            return copy.deepcopy(prompt)
+        raise TypeError(f"Unsupported prompt type for RLHFDataset: {type(prompt)}")
 
     def __getitem__(self, item):
         """For rollout, apply_chat_template has been moved to AgentLoop, so we only return raw_prompt here."""
